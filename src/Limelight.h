@@ -112,6 +112,9 @@ typedef struct _STREAM_CONFIGURATION {
     // in /launch and /resume requests.
     char remoteInputAesKey[16];
     char remoteInputAesIv[16];
+
+    // Speed in Mb/s of the client's wired Ethernet link to the host, or 0 when unknown/not wired.
+    int pyrowaveLinkMbps;
 } STREAM_CONFIGURATION, *PSTREAM_CONFIGURATION;
 
 // Use this function to zero the stream configuration when allocated on the stack or heap
@@ -124,8 +127,8 @@ void LiInitializeStreamConfiguration(PSTREAM_CONFIGURATION streamConfig);
 #define BUFFER_TYPE_SPS      0x01
 #define BUFFER_TYPE_PPS      0x02
 #define BUFFER_TYPE_VPS      0x03
-// Reserved for PyroWave (see "PyroWave reservations" below). Not produced yet.
-#define BUFFER_TYPE_LOST         0x04
+// Negotiated record transport only: missing shard or verified record boundary.
+#define BUFFER_TYPE_LOST 0x04
 #define BUFFER_TYPE_RECORD_START 0x05
 
 typedef struct _LENTRY {
@@ -138,7 +141,7 @@ typedef struct _LENTRY {
     // Size of data in bytes (never <= 0)
     int length;
 
-    // Buffer type (listed above, only set for H.264 and HEVC formats)
+    // Buffer type: NAL kind for H.264/HEVC; record metadata only for negotiated PyroWave records.
     int bufferType;
 } LENTRY, *PLENTRY;
 
@@ -168,6 +171,8 @@ typedef struct _DECODE_UNIT {
     // or frame processing latency is not applicable to the current frame
     // (happens when the frame is repeated).
     uint16_t frameHostProcessingLatency;
+    // Leading record packets containing the coarse wavelet prefix; zero for native/conventional.
+    uint16_t pyrowaveCriticalPackets;
 
     // Receive time of first buffer in microseconds.
     uint64_t receiveTimeUs;
@@ -250,6 +255,15 @@ typedef struct _DECODE_UNIT {
 #define VIDEO_FORMAT_MPEG2           0x00010000 // MPEG-2/H.262 video (Sunshine protocol extension)
 #define VIDEO_FORMAT_H263P           0x00040000 // H.263+ video (Sunshine protocol extension)
 
+// Setup-only transport choice; reset on each connection.
+typedef enum _PYROWAVE_DIALECT {
+    PYROWAVE_DIALECT_NONE = 0,
+    PYROWAVE_DIALECT_NATIVE_WIRE_V1,
+    PYROWAVE_DIALECT_RECORD_FRAMED
+} PYROWAVE_DIALECT;
+PYROWAVE_DIALECT LiGetPyroWaveDialect(void);
+const char* LiGetPyroWaveCompatibilityError(void);
+
 // Masks for clients to use to match video codecs without profile-specific details.
 #define VIDEO_FORMAT_MASK_H264   0x0000000F
 #define VIDEO_FORMAT_MASK_H265   0x00000F00
@@ -257,11 +271,11 @@ typedef struct _DECODE_UNIT {
 #define VIDEO_FORMAT_MASK_MPEG2  0x00010000
 #define VIDEO_FORMAT_MASK_H263P  0x00040000
 #define VIDEO_FORMAT_MASK_10BIT  0x0000AA00
-#define VIDEO_FORMAT_MASK_YUV444 0x0000CC04
+#define VIDEO_FORMAT_MASK_YUV444 (0x0000CC04 | VIDEO_FORMAT_MASK_PYROWAVE_444)
 
 // PyroWave reservations (Sunshine protocol extension used by Vibepollo and
 // PyroWave-capable clients). These values are reserved so they aren't reused;
-// this library does not negotiate PyroWave yet.
+// this library negotiates PyroWave via PyroWave.h.
 //
 // Also reserved on the wire:
 //   x-nv-vqos[0].bitStreamFormat value 100
@@ -275,6 +289,9 @@ typedef struct _DECODE_UNIT {
 #define VIDEO_FORMAT_PYROWAVE_HDR10     0x04000000 // 10-bit 4:2:0
 #define VIDEO_FORMAT_PYROWAVE_HDR10_444 0x08000000 // 10-bit 4:4:4
 #define VIDEO_FORMAT_MASK_PYROWAVE      0x0F000000
+#define VIDEO_FORMAT_MASK_PYROWAVE_444  (VIDEO_FORMAT_PYROWAVE_444 | VIDEO_FORMAT_PYROWAVE_HDR10_444)
+#define VIDEO_FORMAT_MASK_PYROWAVE_HDR10 (VIDEO_FORMAT_PYROWAVE_HDR10 | VIDEO_FORMAT_PYROWAVE_HDR10_444)
+#define VIDEO_FORMAT_MASK_HDR           (VIDEO_FORMAT_MASK_10BIT | VIDEO_FORMAT_MASK_PYROWAVE_HDR10)
 
 // x-ss-video[0].pyrowaveFeatures bits (0x2 was used previously and is not reused)
 #define PYROWAVE_FEATURE_RECORD_FRAMING 0x1

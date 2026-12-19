@@ -1,4 +1,5 @@
 #include "Limelight-internal.h"
+#include "PyroWave.h"
 
 // Uncomment to test 3 byte Annex B start sequences with GFE
 //#define FORCE_3_BYTE_START_SEQUENCES
@@ -50,6 +51,9 @@ static uint32_t firstPacketRtpTimestamp;
 static bool dropStatePending;
 static atomic_bool idrFrameProcessed;
 static PLT_MUTEX stateLock;
+static uint16_t pyrowaveCriticalPackets;
+// Negotiated PyroWave extended FEC block layout (see Video.h).
+static bool extendedFecBlocks;
 
 #define DR_CLEANUP -1000
 
@@ -109,6 +113,8 @@ void initializeVideoDepacketizer(int pktSize) {
     dropStatePending = false;
     consecutiveFrameDrops = 0;
     atomic_store_explicit(&idrFrameProcessed, false, memory_order_relaxed);
+    pyrowaveCriticalPackets = 0;
+    extendedFecBlocks = NegotiatedPyroWaveExtendedFecBlocks;
 #ifdef LC_FUZZING
     // Fuzzing can feed arbitrary out-of-order frame numbers, so always require
     // a full IDR frame on frame loss rather than issuing RFI ranges.
@@ -142,6 +148,14 @@ static void dropFrameState(void) {
     // We're dropping frame state now
     dropStatePending = false;
 
+    if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) {
+        // Each frame is independently decodable; loss requires no IDR/RFI recovery.
+        waitingForIdrFrame = false;
+        waitingForRefInvalFrame = false;
+        waitingForNextSuccessfulFrame = false;
+        cleanupFrameState();
+        return;
+    }
     if (strictIdrFrameWait || !atomic_load_explicit(&idrFrameProcessed, memory_order_acquire) ||
             waitingForIdrFrame || (nalChainHead && frameType == FRAME_TYPE_IDR)) {
         // We'll need an IDR frame now if we're in non-RFI mode, if we've never
@@ -258,9 +272,10 @@ void validateDecodeUnitForPlayback(PDECODE_UNIT decodeUnit) {
             LC_ASSERT_VT(decodeUnit->bufferList->next->next->bufferType == BUFFER_TYPE_PPS);
             LC_ASSERT_VT(decodeUnit->bufferList->next->next->next != NULL);
         }
-        else if (isBitstreamPassthroughFormat()) {
-            // We forward AV1, MPEG-2, and H.263+ bitstreams without NAL parsing.
-            LC_ASSERT_VT(decodeUnit->bufferList->bufferType == BUFFER_TYPE_PICDATA);
+        else if (isBitstreamPassthroughFormat() || (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE)) {
+            // AV1, MPEG-2, H.263+ and PyroWave are passed through without Annex B parsing.
+            LC_ASSERT_VT(decodeUnit->bufferList->bufferType == BUFFER_TYPE_PICDATA ||
+                         (LiGetPyroWaveDialect() == PYROWAVE_DIALECT_RECORD_FRAMED && decodeUnit->bufferList->bufferType == BUFFER_TYPE_RECORD_START));
         }
         else {
             LC_ASSERT(false);
@@ -519,6 +534,7 @@ static void reassembleFrame(int frameNumber, bool frameIsLTR) {
             qdu->decodeUnit.presentationTimeUs = firstPacketPresentationTime;
             qdu->decodeUnit.rtpTimestamp = firstPacketRtpTimestamp;
             qdu->decodeUnit.enqueueTimeUs = PltGetMicroseconds();
+            qdu->decodeUnit.pyrowaveCriticalPackets = pyrowaveCriticalPackets;
 
             // These might be wrong for a few frames during a transition between SDR and HDR,
             // but the effects shouldn't very noticable since that's an infrequent operation.
@@ -658,7 +674,7 @@ static int getBufferFlags(char* data, int length) {
 
 // As an optimization, we can cast the existing packet buffer to a PLENTRY and avoid
 // a malloc() and a memcpy() of the packet data.
-static bool queueFragment(PLENTRY_INTERNAL* existingEntry, char* data, int offset, int length) {
+static bool queueFragment(PLENTRY_INTERNAL* existingEntry, char* data, int offset, int length, bool lost, bool recordStart) {
     PLENTRY_INTERNAL entry;
 
     // Check before allocating or adding to the signed decode-unit length.
@@ -702,7 +718,7 @@ static bool queueFragment(PLENTRY_INTERNAL* existingEntry, char* data, int offse
             *existingEntry = NULL;
         }
 
-        entry->entry.bufferType = getBufferFlags(entry->entry.data, entry->entry.length);
+        entry->entry.bufferType = lost ? BUFFER_TYPE_LOST : recordStart ? BUFFER_TYPE_RECORD_START : getBufferFlags(entry->entry.data, entry->entry.length);
 
         nalChainDataLength += entry->entry.length;
         nalChainFragmentCount++;
@@ -780,7 +796,7 @@ static bool processAvcHevcRtpPayloadSlow(PBUFFER_DESC currentPos, PLENTRY_INTERN
         // To minimize copies, we'll allocate for SPS, PPS, and VPS to allow
         // us to reuse the packet buffer for the picture data in the I-frame.
         if (!queueFragment(containsPicData ? existingEntry : NULL,
-                           currentPos->data, start, currentPos->offset - start)) {
+                           currentPos->data, start, currentPos->offset - start, false, false)) {
             return false;
         }
     }
@@ -839,7 +855,7 @@ static void discardCorruptFrame(uint32_t frameIndex) {
 // The caller will free *existingEntry unless we NULL it.
 static void processRtpPayloadLocked(PNV_VIDEO_PACKET videoPacket, int length,
                              uint64_t receiveTimeUs, uint64_t presentationTimeUs, uint32_t rtpTimestamp,
-                             PLENTRY_INTERNAL* existingEntry) {
+                             bool lost, PLENTRY_INTERNAL* existingEntry) {
     BUFFER_DESC currentPos;
     uint32_t frameIndex;
     uint8_t flags;
@@ -857,8 +873,8 @@ static void processRtpPayloadLocked(PNV_VIDEO_PACKET videoPacket, int length,
     currentPos.offset = 0;
     currentPos.length = length - sizeof(*videoPacket);
 
-    fecCurrentBlockNumber = (videoPacket->multiFecBlocks >> 4) & 0x3;
-    fecLastBlockNumber = (videoPacket->multiFecBlocks >> 6) & 0x3;
+    fecCurrentBlockNumber = LiFecBlockIndex(videoPacket->multiFecBlocks, extendedFecBlocks);
+    fecLastBlockNumber = LiFecLastBlockIndex(videoPacket->multiFecBlocks, extendedFecBlocks);
     frameIndex = videoPacket->frameIndex;
     flags = videoPacket->flags;
     extraFlags = videoPacket->extraFlags;
@@ -1001,6 +1017,13 @@ static void processRtpPayloadLocked(PNV_VIDEO_PACKET videoPacket, int length,
             BbGet16(&bb, &lastPacketPayloadLength);
         }
 
+        pyrowaveCriticalPackets = 0;
+        if (LiGetPyroWaveDialect() == PYROWAVE_DIALECT_RECORD_FRAMED && currentPos.length >= 8 && currentPos.data[currentPos.offset] == 1) {
+            BYTE_BUFFER bb;
+            BbInitializeWrappedBuffer(&bb, currentPos.data, currentPos.offset + 6, 2, BYTE_ORDER_LITTLE);
+            BbGet16(&bb, &pyrowaveCriticalPackets);
+        }
+
         if (APP_VERSION_AT_LEAST(7, 1, 450)) {
             // >= 7.1.450 uses 2 different header lengths based on the first byte:
             // 0x01 indicates an 8 byte header
@@ -1097,7 +1120,7 @@ static void processRtpPayloadLocked(PNV_VIDEO_PACKET videoPacket, int length,
             }
 #endif
 
-            if (!queueFragment(existingEntry, currentPos.data, currentPos.offset, currentPos.length)) {
+            if (!queueFragment(existingEntry, currentPos.data, currentPos.offset, currentPos.length, false, false)) {
                 goto corruptFrame;
             }
         }
@@ -1142,8 +1165,17 @@ static void processRtpPayloadLocked(PNV_VIDEO_PACKET videoPacket, int length,
             }
         }
 
+        if ((NegotiatedVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) &&
+            currentPos.length > PYROWAVE_MAX_FRAME_BYTES - (unsigned)nalChainDataLength) {
+            decodingFrame = false;
+            nextFrameNumber = frameIndex + 1;
+            dropFrameState();
+            return;
+        }
+
         // Other codecs are just passed through as is.
-        if (!queueFragment(existingEntry, currentPos.data, currentPos.offset, currentPos.length)) {
+        if (!queueFragment(existingEntry, currentPos.data, currentPos.offset, currentPos.length, lost,
+                           LiGetPyroWaveDialect() == PYROWAVE_DIALECT_RECORD_FRAMED && (extraFlags & 0x80))) {
             goto corruptFrame;
         }
     }
@@ -1213,10 +1245,10 @@ corruptFrame:
 // The caller will free *existingEntry unless we NULL it
 static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
                        uint64_t receiveTimeUs, uint64_t presentationTimeUs, uint32_t rtpTimestamp,
-                       PLENTRY_INTERNAL* existingEntry) {
+                       bool lost, PLENTRY_INTERNAL* existingEntry) {
     PltLockMutex(&stateLock);
     processRtpPayloadLocked(videoPacket, length, receiveTimeUs, presentationTimeUs,
-                            rtpTimestamp, existingEntry);
+                            rtpTimestamp, lost, existingEntry);
     PltUnlockMutex(&stateLock);
 }
 
@@ -1238,8 +1270,11 @@ void notifyFrameLost(unsigned int frameNumber, bool speculative) {
     // Drop state and determine if we need an IDR frame or if RFI is okay
     dropFrameState();
 
+    if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) {
+        nextFrameNumber = frameNumber + 1;
+    }
     // If dropFrameState() determined that RFI was usable, issue it now
-    if (!waitingForIdrFrame) {
+    else if (!waitingForIdrFrame) {
         LC_ASSERT(waitingForRefInvalFrame);
 
         if (speculative) {
@@ -1287,6 +1322,7 @@ void queueRtpPacket(PRTPV_QUEUE_ENTRY queueEntryPtr) {
                       queueEntry.receiveTimeUs,
                       queueEntry.presentationTimeUs,
                       queueEntry.rtpTimestamp,
+                      queueEntry.isLost,
                       &existingEntry);
 
     if (existingEntry != NULL) {

@@ -1,4 +1,5 @@
 #include "Limelight-internal.h"
+#include "PyroWave.h"
 #include "Rtsp.h"
 #include "VideoFormats.h"
 
@@ -9,6 +10,11 @@
 #define RTSP_RECEIVE_TIMEOUT_SEC 15
 #define RTSP_RETRY_DELAY_MS 500
 #define MAX_RTSP_RESPONSE_SIZE (1024 * 1024)
+
+static PYROWAVE_DIALECT pyrowaveDialect;
+static char pyrowaveCompatibilityError[256];
+PYROWAVE_DIALECT LiGetPyroWaveDialect(void) { return pyrowaveDialect; }
+const char* LiGetPyroWaveCompatibilityError(void) { return pyrowaveCompatibilityError[0] ? pyrowaveCompatibilityError : NULL; }
 
 static int currentSeqNumber;
 static char rtspTargetUrl[256];
@@ -792,6 +798,11 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
     LC_ASSERT(RtspPortNumber != 0);
 
     // Initialize global state
+    pyrowaveDialect = PYROWAVE_DIALECT_NONE;
+    NegotiatedPyroWaveExtendedFecBlocks = false;
+    NegotiatedPyroWaveBitStreamFormat = 0;
+    NegotiatedPyroWaveLinkMbps = false;
+    pyrowaveCompatibilityError[0] = 0;
     currentSeqNumber = 1;
     hasSessionId = false;
     AudioEncryptionEnabled = false;
@@ -879,18 +890,55 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
             goto Exit;
         }
 
-        NegotiatedVideoFormat = chooseVideoFormat(StreamConfig.supportedVideoFormats,
-                                                  serverInfo->serverCodecModeSupport, response.payload);
-        if (NegotiatedVideoFormat == 0) {
-            Limelog("No mutually supported video codec found in RTSP DESCRIBE response\n");
+        PYROWAVE_NEGOTIATION pyro = LiNegotiatePyroWave(StreamConfig.supportedVideoFormats,
+            serverInfo->serverCodecModeSupport, IS_SUNSHINE() ? response.payload : NULL);
+        int pyroFormat = pyro.format;
+        if (pyro.error) {
+            snprintf(pyrowaveCompatibilityError, sizeof(pyrowaveCompatibilityError), "%s", pyro.error);
+            Limelog("PyroWave negotiation rejected: %s\n", pyro.error);
+        }
+        if (pyroFormat) {
+            NegotiatedVideoFormat = pyroFormat;
+            pyrowaveDialect = pyro.dialect;
+            NegotiatedPyroWaveExtendedFecBlocks = pyro.extendedFecBlocks;
+            NegotiatedPyroWaveBitStreamFormat = pyro.bitStreamFormat;
+            NegotiatedPyroWaveLinkMbps = pyro.linkMbpsOffered;
+            Limelog("Negotiated PyroWave dialect=%s bitstream=%s (%s, %s) packetSize=%d fecBlocks=%d linkMbps=%d bitStreamFormat=%d (%s capability bits)\n",
+                    pyro.dialect == PYROWAVE_DIALECT_NATIVE_WIRE_V1 ? "native-wire-v1" : "record-framed",
+                    PYROWAVE_BITSTREAM_ID,
+                    pyroFormat & VIDEO_FORMAT_MASK_PYROWAVE_444 ? "4:4:4" : "4:2:0",
+                    pyroFormat & VIDEO_FORMAT_MASK_PYROWAVE_HDR10 ? "HDR10/10-bit" : "SDR/8-bit", StreamConfig.packetSize,
+                    NegotiatedPyroWaveExtendedFecBlocks ? PYROWAVE_EXTENDED_FEC_BLOCKS : 4,
+                    NegotiatedPyroWaveLinkMbps ? StreamConfig.pyrowaveLinkMbps : 0,
+                    NegotiatedPyroWaveBitStreamFormat,
+                    pyro.layout == PYROWAVE_SCM_LAYOUT_UPSTREAM ? "upstream" :
+                    pyro.layout == PYROWAVE_SCM_LAYOUT_FORK ? "fork" : "legacy");
+        }
+        else if ((StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_PYROWAVE) &&
+                 !(StreamConfig.supportedVideoFormats & (VIDEO_FORMAT_MASK_H264 | VIDEO_FORMAT_MASK_H265 | VIDEO_FORMAT_MASK_AV1))) {
+            Limelog("Host does not support requested PyroWave wire version or color mode\n");
             ret = -1;
             freeMessage(&response);
             goto Exit;
+        }
+        else {
+            NegotiatedVideoFormat = chooseVideoFormat(StreamConfig.supportedVideoFormats,
+                                                      serverInfo->serverCodecModeSupport, response.payload);
+            if (NegotiatedVideoFormat == 0) {
+                Limelog("No mutually supported video codec found in RTSP DESCRIBE response\n");
+                ret = -1;
+                freeMessage(&response);
+                goto Exit;
+            }
         }
 
         if ((NegotiatedVideoFormat & VIDEO_FORMAT_MASK_H264) &&
                 (StreamConfig.width > 4096 || StreamConfig.height > 4096)) {
             Limelog("WARNING: Streaming at resolutions above 4K using H.264 will likely fail!\n");
+        }
+
+        if (!(NegotiatedVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE)) {
+            pyrowaveCompatibilityError[0] = 0;
         }
 
         // Look for the SDP attribute that indicates we're dealing with a server that supports RFI
@@ -1106,6 +1154,19 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         }
 
         if (response.message.response.statusCode != 200) {
+            if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) {
+                if (response.payload && response.payloadLength > 0 &&
+                    response.payloadLength < (int)sizeof(pyrowaveCompatibilityError) &&
+                    !strncmp(response.payload, "PyroWave ANNOUNCE rejected:", strlen("PyroWave ANNOUNCE rejected:"))) {
+                    snprintf(pyrowaveCompatibilityError, sizeof(pyrowaveCompatibilityError), "%.*s",
+                             response.payloadLength, response.payload);
+                } else {
+                    snprintf(pyrowaveCompatibilityError, sizeof(pyrowaveCompatibilityError),
+                             "PyroWave ANNOUNCE rejected by host (RTSP %d); check host protocol/profile logs",
+                             response.message.response.statusCode);
+                }
+                Limelog("%s\n", pyrowaveCompatibilityError);
+            }
             Limelog("RTSP ANNOUNCE request failed: %d\n",
                 response.message.response.statusCode);
             ret = response.message.response.statusCode;

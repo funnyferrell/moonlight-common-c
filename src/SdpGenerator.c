@@ -1,5 +1,6 @@
 #include "VideoFormats.h"
 #include "Limelight-internal.h"
+#include "PyroWave.h"
 #include <inttypes.h>
 
 #define MAX_OPTION_NAME_LEN 128
@@ -342,7 +343,30 @@ static PSDP_OPTION getAttributesList(void) {
     snprintf(payloadStr, sizeof(payloadStr), "%d", slicesPerFrame);
     err |= addAttributeString(&optionHead, "x-nv-video[0].videoEncoderSlicesPerFrame", payloadStr);
 
-    if (NegotiatedVideoFormat & (VIDEO_FORMAT_MASK_AV1 | VIDEO_FORMAT_MASK_MPEG2 | VIDEO_FORMAT_MASK_H263P)) {
+    if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) {
+        snprintf(payloadStr, sizeof(payloadStr), "%d",
+                 NegotiatedPyroWaveBitStreamFormat ? NegotiatedPyroWaveBitStreamFormat : PYROWAVE_BITSTREAM_FORMAT);
+        err |= addAttributeString(&optionHead, "x-nv-vqos[0].bitStreamFormat", payloadStr);
+        err |= addAttributeString(&optionHead, "x-ss-pyrowave.bitstream", PYROWAVE_BITSTREAM_ID);
+        if (LiGetPyroWaveDialect() == PYROWAVE_DIALECT_RECORD_FRAMED) {
+            err |= addAttributeString(&optionHead, "x-ss-pyrowave.dialect", "record-framed");
+            err |= addAttributeString(&optionHead, "x-ss-video[0].pyrowaveAdaptiveFec", "0");
+            err |= addAttributeString(&optionHead, "x-ss-video[0].pyrowaveAdaptiveBitrate", "0");
+            err |= addAttributeString(&optionHead, "x-ss-video[0].pyrowaveFeatures", "1");
+        } else {
+            err |= addAttributeString(&optionHead, "x-ss-pyrowave.version", "1");
+            err |= addAttributeString(&optionHead, "x-ss-pyrowave.dialect", "native-wire-v1");
+        }
+        if (NegotiatedPyroWaveExtendedFecBlocks) {
+            err |= addAttributeString(&optionHead, PYROWAVE_FEC_BLOCKS_ATTRIBUTE, PYROWAVE_EXTENDED_FEC_BLOCKS_VALUE);
+        }
+        if (NegotiatedPyroWaveLinkMbps && StreamConfig.pyrowaveLinkMbps > 0 &&
+            StreamConfig.pyrowaveLinkMbps <= PYROWAVE_MAX_LINK_MBPS) {
+            snprintf(payloadStr, sizeof(payloadStr), "%d", StreamConfig.pyrowaveLinkMbps);
+            err |= addAttributeString(&optionHead, PYROWAVE_LINK_MBPS_ATTRIBUTE, payloadStr);
+        }
+    }
+    else if (NegotiatedVideoFormat & (VIDEO_FORMAT_MASK_AV1 | VIDEO_FORMAT_MASK_MPEG2 | VIDEO_FORMAT_MASK_H263P)) {
         // Sunshine codec extensions use GameStream framing and shared wire identifiers.
         snprintf(payloadStr, sizeof(payloadStr), "%d", getVideoBitStreamFormat(NegotiatedVideoFormat));
         if (NegotiatedVideoFormat & (VIDEO_FORMAT_MASK_MPEG2 | VIDEO_FORMAT_MASK_H263P)) {
@@ -360,7 +384,7 @@ static PSDP_OPTION getAttributesList(void) {
     }
 
     // Enable HDR if requested
-    if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_10BIT) {
+    if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_HDR) {
         err |= addAttributeString(&optionHead, "x-nv-video[0].dynamicRangeMode", "1");
     }
     else {

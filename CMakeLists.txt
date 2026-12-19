@@ -95,3 +95,17 @@ target_include_directories(moonlight-common-c SYSTEM PRIVATE
 )
 
 target_compile_definitions(moonlight-common-c PRIVATE HAS_SOCKLEN_T)
+
+option(PYROWAVE_PROTOCOL_TESTS "Build PyroWave protocol tests" OFF)
+if(PYROWAVE_PROTOCOL_TESTS)
+  enable_testing()
+  add_executable(pyrowave-protocol-test tests/pyrowave_protocol.c)
+  target_include_directories(pyrowave-protocol-test PRIVATE src enet/include)
+  target_link_libraries(pyrowave-protocol-test PRIVATE moonlight-common-c)
+  add_test(NAME pyrowave-protocol COMMAND pyrowave-protocol-test)
+
+  add_executable(pyrowave-record-queue-test tests/pyrowave_record_queue.c src/RtpVideoQueue.c)
+  target_include_directories(pyrowave-record-queue-test PRIVATE src enet/include nanors nanors/deps nanors/deps/obl)
+  target_compile_definitions(pyrowave-record-queue-test PRIVATE HAS_SOCKLEN_T)
+  add_test(NAME pyrowave-record-queue COMMAND pyrowave-record-queue-test)
+endif()
